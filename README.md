@@ -16,10 +16,11 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-`clochan` is a console dashboard and launcher for the local **Basalt** inference engine.
-It combines Basalt's web UI tabs into one Textual TUI with btop-like area charts, a
-multi-model-aware title/overview, process control, offline hardware fallback, usage
-tracking, theme persistence and a log viewer.
+`clochan` is a console dashboard, launcher and model manager for the local **Basalt**
+inference engine. It combines Basalt's web UI tabs into one Textual TUI with btop-like
+area charts, a multi-model-aware title/overview, model switching/loading/unloading,
+process control, offline hardware fallback, usage tracking, theme persistence and a
+log viewer.
 
 This repository is a fork of the original project by Mike Deblin:
 **https://github.com/mikedeblin/Clochan**. The fork is distributed under the same MIT
@@ -36,13 +37,19 @@ supports the `/tmp/basalt-server.{pid,log}` convention.
 
 ![Dashboard](clochan.png)
 
-## Fork highlights (v0.2.0)
+## Fork highlights (v0.3.0)
 
 Compared with the upstream baseline, this fork adds or changes:
 
 - **New default layout**: binary at `~/basalt/bin/basalt`, config at
   `~/basalt/basalt_config.json`, model directory at `~/models`, launch log at
   `/tmp/basalt-server.log`, PID file at `/tmp/basalt-server.pid`.
+- **Model management**: a full-width MODELS panel and an interactive model manager
+  (`[m]`) list every configured model with its state (`loaded`, `loading`, `asleep`,
+  `parked`, `unloaded`, `failed`, `starting`), context, GPU assignment, running/queued
+  counters, failure reason and load progress. Selected models can be loaded/switched
+  with `[Enter]` or unloaded with `[x]`; unloads and switches away from a loaded model
+  require confirmation. Active API calls and swap progress are shown while they run.
 - **Richer first-run setup**: saves `basalt_bin`, `basalt_config`, `url`, `models_dir`
   and `theme` to `~/.config/clochan/config.json`. With existing default paths it can
   auto-save without prompting; `--setup` forces the wizard again.
@@ -58,10 +65,10 @@ Compared with the upstream baseline, this fork adds or changes:
   `OFFLINE` or `STARTING / SWAPPING…` (if a Basalt PID is alive) and falls back to local
   RAM/disk data plus NVIDIA GPU telemetry via `nvidia-smi` where available. Online
   monitoring is independent of GPU vendor because it uses Basalt's `/metrics`.
-- **Multi-model awareness**: the active model is shown in the title, OVERVIEW and
-  TOTALS; configured model names from `basalt_config.json` are shown in OFFLINE/TOTALS.
-  Model entries may use `alias`, `name` or `id` (in that priority); a dict of models
-  uses its keys.
+- **Multi-model awareness**: the active model is shown in the title, OVERVIEW, MODELS
+  and TOTALS; configured model names from `basalt_config.json` are shown in
+  OFFLINE/MODELS/TOTALS. Model entries may use `alias`, `name` or `id` (in that
+  priority); a dict of models uses its keys.
 - **NVMe and expert-spill visibility**: RAM & NVMe shows free/total space for
   `models_dir`; EXPERTS uses a red warning when experts are spilled to SSD and a green
   check when none are spilled, plus free RAM.
@@ -77,16 +84,19 @@ Compared with the upstream baseline, this fork adds or changes:
 - **Logs overlay `[g]`**: shows the last 35 lines of `/tmp/basalt-server.log` with
   red/yellow/green highlighting for errors, warnings and ready/loaded messages; refreshes
   while open.
-- **Asynchronous polling**: network reads run in a Textual worker thread every second,
-  so a slow or unreachable engine does not freeze the UI; `[r]` refreshes immediately.
+- **Asynchronous polling and controls**: network reads run in a Textual worker thread
+  every second, so a slow or unreachable engine does not freeze the UI; `[r]` refreshes
+  immediately. Model control requests run on a background daemon thread because a
+  cold `/v1/load` (or a model swap) can block for minutes.
 - **Usage tracking improvements**: SQLite storage at `~/.config/clochan/usage.db`,
   flushing every 15 seconds and when opening Usage/exiting, plus Basalt-restart
   detection (when the request counter drops) so deltas do not go negative.
-- **Version string**: title bar shows `clochan v0.2.0` next to the BASALT version,
+- **Version string**: title bar shows `clochan v0.3.0` next to the BASALT version,
   active model and endpoint URL.
 
-Clochan remains read-only against the engine: it only issues `GET /metrics` and
-`GET /health` and never writes to Basalt itself.
+Clochan monitors Basalt via `GET /metrics` and `GET /health` and manages models via
+Basalt's JSON control endpoints `POST /v1/load` and `POST /v1/unload` (body
+`{"model": "<name>"}`). It does not edit `basalt_config.json` or model files.
 
 ## Requirements and file layout
 
@@ -115,6 +125,9 @@ Runtime requirements:
 - GPU hardware: no specific GPU model or vendor is required. In online mode Clochan
   renders whatever GPUs Basalt exposes via `/metrics`; the reference machine used an
   RTX 5090, but other hardware supported by Basalt works the same way.
+- Basalt model control API: online model load/switch/unload requires a reachable
+  Basalt with `POST /v1/load` and `POST /v1/unload` enabled. The documented/tested
+  setup runs without an API key; Clochan does not send authentication credentials.
 - Optional: `ss` from `iproute2` or `lsof` for external Basalt PID detection; without
   either, detection relies on `/tmp/basalt-server.pid`.
 - Optional: `nvidia-smi` (NVIDIA driver) for the offline GPU fallback. Without it, the
@@ -230,7 +243,7 @@ The wizard asks for:
 - **Basalt Binary** — default `$HOME/basalt/bin/basalt`
 - **Basalt Config** — default `$HOME/basalt/basalt_config.json`
 - **Basalt URL** — default `http://127.0.0.1:8080`
-- **Models-Ordner (für NVMe-Anzeige)** — default `$HOME/models`
+- **Models folder (for NVMe display)** — default `$HOME/models`
 
 Press Enter to accept a default; tilde paths (`~/...`) are expanded. Answers are saved to
 `$HOME/.config/clochan/config.json`, alongside the default `theme` (`tokyo`):
@@ -291,38 +304,76 @@ curl -fsS http://127.0.0.1:8080/health
 
 Expected commissioning sequence in the TUI:
 
-1. `OFFLINE` while nothing is running (with config model names and local hardware data if
-   `nvidia-smi` is available).
+1. `OFFLINE` while nothing is running (with config model names in MODELS and local
+   hardware data if `nvidia-smi` is available).
 2. `STARTING / SWAPPING…` while a Basalt PID is alive but `/metrics` is not ready yet.
 3. `READY` with the active model name once metrics arrive; a desktop notification
-   reports `Basalt bereit (<model>)`.
-4. Press `g` to inspect `/tmp/basalt-server.log`, `u` for usage and `r` to force a
-   refresh. If an external Basalt was started outside Clochan, the log viewer says
-   that no launch log file is present.
+   reports `Basalt ready (<model>)`. MODELS shows each configured model's status,
+   startup checking progress and any swap phase.
+4. Press `m` to inspect/manage models, `g` to inspect `/tmp/basalt-server.log`, `u` for
+   usage and `r` to force a refresh. If an external Basalt was started outside Clochan,
+   the log viewer says that no launch log file is present.
 
 ## Controls
 
 | Key | Action |
 |---|---|
-| `q` | Quit. If a Basalt process is owned/detected, an in-screen dialog asks **Leave running** or **Stop Basalt**; move with left/right arrows and confirm with Enter. If Usage or Logs is open, `q` closes it first; press `q` again to exit. |
+| `q` | Quit. If a Basalt process is owned/detected, an in-screen dialog asks **Leave running** or **Stop Basalt**; move with left/right arrows and confirm with Enter. If a confirmation, Models, Usage or Logs overlay is open, `q` closes it first; press `q` again to exit. |
 | `t` | Cycle through the 8 themes and save the choice in `config.json`. |
 | `l` | Launch Basalt detached if not already running (same checks as `--launch`). |
 | `k` | Stop the owned or detected Basalt process (`SIGTERM`, then `SIGKILL` fallback after 5 seconds); clears the PID file. |
+| `m` | Toggle the Models manager overlay. While open, use `↑`/`↓` to select a model. |
+| `↑` / `↓` | Move the model selection inside the Models manager. Outside that overlay they scroll the main page normally. |
+| `Enter` | Load or switch to the selected model in the Models manager. A switch away from a loaded model asks for confirmation. |
+| `x` | Unload the selected model in the Models manager (after confirmation). |
 | `u` | Toggle the Usage panel (today, current session, last 7 days). |
 | `g` | Toggle the Basalt log overlay (last 35 lines of `/tmp/basalt-server.log`, live-refreshed while open). |
 | `r` | Refresh metrics immediately. |
-| Arrow keys | Move between dialog buttons while an overlay dialog is open. |
-| `Esc` | Close Usage/Logs/dialog overlays. |
+| Arrow keys | Move between dialog buttons while a dialog or confirmation overlay is open. |
+| `Esc` | Close confirmation/Models/Usage/Logs/dialog overlays. |
 
 The page is scrollable; on terminals at least 110 columns wide panels are arranged in two
 columns, otherwise they stack vertically. Mouse/terminal scrolling is handled by
 Textual's scroll container, and the terminal's native copy selection remains available.
 
+## Model management
+
+The MODELS panel is always visible and summarizes Basalt's model list. Press `m` to open
+the full Models manager:
+
+- Each row shows a status glyph, state (`loaded`, `loading`, `asleep`, `parked`,
+  `unloaded`, `failed`, `starting` or `offline`), model name, context length, GPU
+  assignment and extra details such as running/queued requests, load progress or a
+  failure reason.
+- The header/summary shows the active model, startup checking progress, swap
+  (`from → to`, phase, elapsed time, waiting count), pending control action and the last
+  API error.
+- Select a model with `↑`/`↓`. `Enter` loads an unloaded/parked model, wakes an asleep
+  model, or switches to another model. `x` unloads a loaded/asleep model or evicts a
+  parked model.
+- Unloading and switching away from a loaded model require an explicit confirmation
+  dialog (**Cancel** / **Confirm**). Loading into an empty GPU or waking a model does
+  not require confirmation.
+- Only one model control request is in flight at a time. While it runs, the manager
+  shows `PENDING LOAD/UNLOAD <model> <elapsed>s` and disables further controls; the
+  request runs on a background daemon thread so polling and the UI stay responsive.
+- `POST /v1/load` can take minutes and blocks on Basalt until loading/swap finishes, so
+  completion triggers an immediate metrics refresh. Failures are shown in the manager
+  and MODELS panel with readable messages:
+  - `404` — model not found;
+  - `409 model_busy` — a request is running/queued or another swap/unload is active;
+  - `415` — Basalt rejected the JSON content type;
+  - `503` — server/engine/GPU unavailable, starting, or load failure;
+  - network/timeout errors are reported without freezing the UI.
+- Outside online mode the manager remains readable but lists configured model names as
+  `offline` and refuses controls until Basalt answers `/metrics` again.
+
 ## Panels
 
 | Panel | Content |
 |---|---|
-| **OVERVIEW** | Ready/loading state, active model, decode and prefill tok/s, engine state (including swapping), queued/slots/load, cached percentage and best decode. In offline mode: error, config model names and `[l]` hint. |
+| **MODELS** | Full-width model summary from Basalt's `/metrics` `models`/`swap`/`startup` data: per-model state glyph/state/name/context/GPU plus loading progress or parked size, active model, swap phase and elapsed time, startup checking, pending control action/elapsed time and API error. Offline mode lists configured model names as offline. |
+| **OVERVIEW** | Ready/loading/starting/swapping/unloading/asleep/unloaded state, active model, decode and prefill tok/s, engine state, queued/slots/load, cached percentage and best decode. During transitions it adds the swap line and pending action timer. In offline mode: error, configured model names and `[l]` hint. |
 | **SLOT** | Current request speed, TTFT/elapsed, generated prompt tokens, gradient context-usage bar, cache hit/prefix, read time, draft statistics and lookup split. |
 | **MEMORY** | Per-GPU VRAM bars and SYSTEM RAM bar, with gradient shading in truecolor terminals and used/total/percent totals. |
 | **HARDWARE** | GPU blocks sorted by GPU index: load, power/limit, temperature, SM/memory clocks, PCIe width/generation, RX/TX traffic and VRAM breakdown (`experts`, `kv`, `other`). Offline fallback uses `nvidia-smi`. |
@@ -364,8 +415,12 @@ currently plots GPU0 from Basalt's history.) Only the optional offline fallback 
 - **Terminal color behavior**: `COLORTERM=truecolor` or `24bit` enables the hex palettes
   and gradient bars; otherwise named 16-color styles are used for compatibility with
   plain TTYs. `COLORTERM` is intentionally not overwritten.
-- **Read-only**: only `GET /metrics` and `GET /health` are sent to Basalt. Local files
-  written are `~/.config/clochan/config.json`, `~/.config/clochan/usage.db`,
+- **Model control API**: monitoring sends `GET /metrics` and `GET /health`. Confirmed
+  load/switch/unload actions send `POST /v1/load` or `POST /v1/unload` with
+  `Content-Type: application/json` and body `{"model": "<selected name>"}`. Clochan
+  never writes `basalt_config.json` or model files; Basalt owns the model lifecycle,
+  cache/parking and error responses. Local files written are
+  `~/.config/clochan/config.json`, `~/.config/clochan/usage.db`,
   `/tmp/basalt-server.log` and `/tmp/basalt-server.pid` when started through Clochan.
 
 ## License

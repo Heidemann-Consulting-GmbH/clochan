@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Clochan - Basalt launcher + single-screen TUI monitor (Textual).
+"""Clochan - Basalt launcher + single-screen TUI monitor and model control (Textual).
 
 Developed and tested for a local Basalt setup (Ubuntu desktop & CLI-only TTY,
 reference system with RTX 5090, multi-model basalt_config.json, compatible with
 /tmp/basalt-server.{pid,log}). Online hardware display is vendor-independent via
 Basalt /metrics; only the optional offline GPU fallback uses nvidia-smi.
+Model loading and unloading use Basalt's POST /v1/load and POST /v1/unload.
 
 Usage:
   python clochan.py                # monitor a running Basalt server
@@ -21,18 +22,21 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
 from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
+from textual.binding import Binding
 from textual.color import Color
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Button, Static
 
-CLOCHAN_VERSION = "0.2.0"
+CLOCHAN_VERSION = "0.3.0"
 
 # Honest detection for truecolor vs. 16-color TTY (Ubuntu multi-user.target)
 TRUECOLOR = os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit")
@@ -94,6 +98,30 @@ COL = {
     Z_OTH: C("#e0af68", "yellow"),
     Z_FREE: C("#565f89", "white"),
 }
+MODEL_GLYPH = {
+    "loaded": "●",
+    "loading": "◐",
+    "unloading": "◐",
+    "asleep": "☾",
+    "parked": "◆",
+    "unloaded": "○",
+    "failed": "✕",
+    "starting": "◌",
+    "offline": "○",
+}
+MODEL_COL = {
+    "loaded": C("#9ece6a", "green"),
+    "loading": C("#e0af68", "yellow"),
+    "unloading": C("#e0af68", "yellow"),
+    "asleep": C("#7dcfff", "cyan"),
+    "parked": C("#bb9af7", "magenta"),
+    "unloaded": C("#565f89", "bright_black"),
+    "failed": C("#f7768e", "red"),
+    "starting": C("#e0af68", "yellow"),
+    "offline": C("#565f89", "bright_black"),
+}
+
+MODEL_CONTROL_TIMEOUT = 1800.0   # a cold /v1/load can take minutes; unload is normally quick
 
 
 # ---- HTTP & API helper functions ----
@@ -101,6 +129,64 @@ def _get(url: str, timeout: float = 2.5):
     req = urllib.request.Request(url, headers={"Cache-Control": "no-cache"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def _decode_json(raw: str, fallback_message: str = "") -> dict:
+    raw = (raw or "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return {"error": {"message": raw}}
+    if isinstance(data, dict):
+        return data
+    return {"result": data}
+
+
+def _post_json(url: str, payload: dict, timeout: float = MODEL_CONTROL_TIMEOUT):
+    """POST a JSON object and return (HTTP status, body). HTTP errors are returned for UI handling."""
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="POST",
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = _decode_json(r.read().decode("utf-8", "replace"))
+            return int(r.status), body
+    except urllib.error.HTTPError as e:
+        try:
+            raw = e.read().decode("utf-8", "replace")
+        except Exception:
+            raw = ""
+        body = _decode_json(raw)
+        if not body:
+            body = {"error": {"message": str(e.reason or e)}}
+        return int(e.code), body
+
+
+def _api_error_message(body, code=None) -> str:
+    """Extract a readable error message from a Basalt control response."""
+    msg = ""
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict):
+            msg = err.get("message") or err.get("type") or ""
+        elif err:
+            msg = str(err)
+        if not msg:
+            msg = body.get("message") or body.get("status") or ""
+    elif isinstance(body, str):
+        msg = body.strip()
+    elif body:
+        msg = str(body)
+    msg = str(msg).strip()
+    if not msg and code is not None:
+        msg = f"HTTP {code}"
+    return msg
 
 
 def _fetch_snapshot(url: str):
@@ -275,9 +361,14 @@ def _model_name(m, h):
     if eng.get("model"):
         return eng["model"]
     ms = m.get("models") or []
-    if ms:
-        return ms[0].get("id", "?")
-    return h.get("model", "?")
+    for row in ms:
+        if isinstance(row, dict) and _model_status_raw(row) in ("loaded", "loading"):
+            return _model_key(row)
+    if h.get("model"):
+        return h["model"]
+    if ms and isinstance(ms[0], dict):
+        return _model_key(ms[0])
+    return "?"
 
 
 def _gpu_mem_zones(g):
@@ -339,6 +430,81 @@ def short_name(n):
     return (n or "gpu").replace("NVIDIA GeForce ", "").replace("NVIDIA ", "")
 
 
+def _clip(s, width: int) -> str:
+    """Collapse whitespace and shorten a string with an ellipsis to at most `width` chars."""
+    s = " ".join(str(s if s is not None else "").split())
+    if width <= 1:
+        return s[:1]
+    return s if len(s) <= width else s[:width - 1] + "…"
+
+
+def _fmt_context(n) -> str:
+    try:
+        n = int(n)
+    except Exception:
+        return "-"
+    if n <= 0:
+        return "-"
+    return f"{n / 1_048_576:.1f}M" if n >= 1_000_000 else f"{n / 1000:.0f}K"
+
+
+def _model_ctx(m) -> int | None:
+    n = m.get("context_length")
+    if not isinstance(n, int) or isinstance(n, bool) or n <= 0:
+        n = (m.get("meta") or {}).get("n_ctx") if isinstance(m.get("meta"), dict) else None
+    return n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else None
+
+
+def _model_status_raw(m) -> str:
+    st = m.get("status")
+    val = st.get("value") if isinstance(st, dict) else st
+    val = str(val or "unknown").lower()
+    return val or "unknown"
+
+
+def _model_failed_reason(m) -> str:
+    st = m.get("status")
+    if isinstance(st, dict) and st.get("error"):
+        return str(st["error"])
+    return ""
+
+
+def _model_status(m) -> str:
+    """Normalized display state for a Basalt model row."""
+    raw = _model_status_raw(m)
+    if raw == "unloaded" and isinstance(m.get("parked_mib"), (int, float)):
+        return "parked"
+    if raw == "loaded" and m.get("asleep") is True:
+        return "asleep"
+    return raw
+
+
+def _model_gpu_label(m) -> str:
+    b = m.get("basalt") or {}
+    if not isinstance(b, dict):
+        return ""
+    ids = b.get("gpu_ids")
+    if isinstance(ids, list) and ids:
+        return "GPU" + ",".join(str(i) for i in ids)
+    ng = b.get("gpus")
+    if isinstance(ng, int) and not isinstance(ng, bool) and ng > 0:
+        return f"{ng} GPU"
+    return ""
+
+
+def _model_key(m) -> str:
+    """Stable display/API key of a Basalt model row."""
+    return str(m.get("id") or m.get("alias") or m.get("name") or "?")
+
+
+def _fmt_mib(v) -> str:
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        return "-"
+    return f"{n / 1024:.1f}G" if n >= 1024 else f"{n:.0f}M"
+
+
 def _hex(c):
     c = c.lstrip("#")
     return tuple(int(c[i:i + 2], 16) for i in (0, 2, 4))
@@ -362,7 +528,7 @@ def area_chart(vals, width, height, color):
     vals = [float(v) for v in vals if isinstance(v, (int, float))][-width:]
     t = Text()
     if not vals:
-        t.append("  (noch keine Daten)", style=DIM)
+        t.append("  (no data yet)", style=DIM)
         return t
     lo, hi = min(vals), max(vals)
     rng = (hi - lo) or 1.0
@@ -421,7 +587,7 @@ def expert_map_text(m, cols=64):
     tiers, _ = _expert_map(m)
     t = Text()
     if not tiers:
-        t.append("(keine Expert-Map verfügbar)", style=DIM)
+        t.append("(no expert map available)", style=DIM)
         return t
     for i, tier in enumerate(tiers):
         if i and i % cols == 0:
@@ -484,12 +650,12 @@ def save_config():
 
 def first_run_wizard():
     print("=== Clochan Setup ===")
-    print(f"Einstellungen werden in {CONFIG_PATH} gespeichert.")
+    print(f"Settings are saved to {CONFIG_PATH}.")
     for key, prompt in (
         ("basalt_bin", "Basalt Binary"),
         ("basalt_config", "Basalt Config"),
         ("url", "Basalt URL"),
-        ("models_dir", "Models-Ordner (für NVMe-Anzeige)"),
+        ("models_dir", "Models folder (for NVMe display)"),
     ):
         val = input(f"{prompt} [{CFG[key]}]: ").strip()
         if val:
@@ -502,12 +668,12 @@ def launch_basalt():
     port = _extract_port(CFG["url"])
     existing_pid = _port_pid(port)
     if existing_pid or server_reachable(CFG["url"]):
-        return None, f"Basalt läuft bereits (PID {existing_pid or '?'})"
+        return None, f"Basalt is already running (PID {existing_pid or '?'})"
 
     if not os.path.isfile(CFG["basalt_bin"]) or not os.access(CFG["basalt_bin"], os.X_OK):
-        return None, f"Binary nicht gefunden/ausführbar: {CFG['basalt_bin']}"
+        return None, f"Binary not found or not executable: {CFG['basalt_bin']}"
     if not os.path.isfile(CFG["basalt_config"]):
-        return None, f"Config nicht gefunden: {CFG['basalt_config']}"
+        return None, f"Config not found: {CFG['basalt_config']}"
 
     log_dir = os.path.dirname(LAUNCH_LOG)
     if log_dir:
@@ -559,7 +725,7 @@ def apply_theme(app):
             w = app.query_one(bar_id)
             w.styles.background = bar
             w.styles.color = fg
-        for box_id in ("#dialog-box", "#usage-box", "#logs-box"):
+        for box_id in ("#dialog-box", "#usage-box", "#logs-box", "#models-box", "#confirm-box"):
             w = app.query_one(box_id)
             w.styles.background = bg
             w.styles.border = ("round", acc)
@@ -594,15 +760,26 @@ class Clochan(App):
     #logs-box { width: 92%; height: 85%; border: round #7aa2f7;
                 background: #1a1b26; padding: 1 2; }
     #logs-scroll { height: 1fr; }
+    #models-box { width: 92%; height: 85%; border: round #7aa2f7;
+                 background: #1a1b26; padding: 1 2; }
+    #models-scroll { height: 1fr; }
+    #confirm-box { width: 72; height: auto; border: round #7aa2f7;
+                   background: #1a1b26; padding: 1 2; }
+    #confirm-btns { height: auto; width: 100%; align: center middle; margin-top: 1; }
     """
     BINDINGS = [
         ("q", "quit", "Quit"),
         ("t", "theme", "Theme"),
         ("l", "launch", "Launch"),
         ("k", "stop", "Stop"),
+        ("m", "models", "Models"),
         ("u", "usage", "Usage"),
         ("g", "logs", "Logs"),
         ("r", "refresh", "Refresh"),
+        Binding("up", "model_prev", "", show=False, priority=True),
+        Binding("down", "model_next", "", show=False, priority=True),
+        Binding("enter", "model_load", "", show=False),
+        Binding("x", "model_unload", "", show=False),
         ("left", "nav_left", ""),
         ("right", "nav_right", ""),
         ("escape", "dismiss_overlays", ""),
@@ -621,6 +798,21 @@ class Clochan(App):
         self._last_totals = None
         self._app_start = time.time()
         self.two = False
+        self.models = []
+        self.selected_model = None
+        self._model_active = None
+        self._models_online = False
+        self._model_live = {}
+        self._model_swap = None
+        self._model_startup = None
+        self._model_engine = {}
+        self._model_health = {}
+        self._model_pending = None
+        self._model_error = None
+        self._confirm_action = None
+        self._confirm_model = None
+        self._confirm_title = ""
+        self._confirm_message = ""
 
     def _title_text(self) -> Text:
         t = Text()
@@ -636,7 +828,7 @@ class Clochan(App):
         t = Text()
         t.append("[q] Quit  [t] Theme (", style=DIM)
         t.append(THEMES[THEME_I]["name"], style=ACC)
-        t.append(")  [l] Launch  [k] Stop  [u] Usage  [g] Logs  [r] Refresh", style=DIM)
+        t.append(")  [l] Launch  [k] Stop  [m] Models  [u] Usage  [g] Logs  [r] Refresh", style=DIM)
         try:
             self.query_one("#foot").update(t)
         except Exception:
@@ -658,6 +850,7 @@ class Clochan(App):
             yield Static(self._title_text(), id="title")
 
         with VerticalScroll(id="scroll"):
+            yield panel("p-models", "MODELS")
             if self.two:
                 with Horizontal(id="body"):
                     with Vertical(classes="col"):
@@ -701,14 +894,26 @@ class Clochan(App):
                 with VerticalScroll(id="logs-scroll"):
                     yield Static("", id="logs-body")
 
+        with Vertical(id="models", classes="overlay"):
+            with Vertical(id="models-box"):
+                with VerticalScroll(id="models-scroll"):
+                    yield Static("", id="models-body")
+
+        with Vertical(id="confirm", classes="overlay"):
+            with Vertical(id="confirm-box"):
+                yield Static("", id="confirm-msg")
+                with Horizontal(id="confirm-btns"):
+                    yield Button("Cancel", id="confirm-no", variant="primary")
+                    yield Button("Confirm", id="confirm-yes", variant="error")
+
         yield Static("", id="foot")
 
     def on_mount(self):
         ids = {
-            "OVERVIEW": "#p-over", "MEMORY": "#p-mem", "HARDWARE": "#p-gpu",
-            "REQUESTS": "#p-req", "EXPERTS": "#p-exp", "EXPERT MAP": "#p-map",
-            "RAM": "#p-ram", "GRAPHS": "#p-hist", "TOTALS": "#p-tot",
-            "SLOT": "#p-slot",
+            "MODELS": "#p-models", "OVERVIEW": "#p-over", "MEMORY": "#p-mem",
+            "HARDWARE": "#p-gpu", "REQUESTS": "#p-req", "EXPERTS": "#p-exp",
+            "EXPERT MAP": "#p-map", "RAM": "#p-ram", "GRAPHS": "#p-hist",
+            "TOTALS": "#p-tot", "SLOT": "#p-slot",
         }
         self.p = {k: self.query_one(v) for k, v in ids.items()}
         self.panels = list(self.p.values())
@@ -717,18 +922,566 @@ class Clochan(App):
             self.ext_pid = _port_pid(self.port)
         self.set_interval(1.0, self.poll)
         self.set_interval(15.0, self._flush_usage)
+        self._refresh_model_views()
         self.poll()
 
     # ---- Overlay helpers ----
+    def _overlay_open(self, oid: str) -> bool:
+        try:
+            return "on" in (self.query_one(oid).classes or [])
+        except Exception:
+            return False
+
+    def _close_overlay(self, oid: str):
+        try:
+            self.query_one(oid).remove_class("on")
+        except Exception:
+            pass
+
     def _any_overlay_open(self) -> bool:
-        for oid in ("#dialog", "#usage", "#logs"):
-            if "on" in (self.query_one(oid).classes or []):
+        for oid in ("#dialog", "#usage", "#logs", "#models", "#confirm"):
+            if self._overlay_open(oid):
                 return True
         return False
 
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        # Model navigation/control keys only apply while the Models manager is open.
+        # Disabling them elsewhere lets arrows scroll the main page and Enter reach
+        # focused dialog/confirmation buttons.
+        if action in ("model_prev", "model_next", "model_load", "model_unload"):
+            return self._overlay_open("#models") and not self._overlay_open("#confirm")
+        return True
+
     def action_dismiss_overlays(self):
-        for oid in ("#dialog", "#usage", "#logs"):
-            self.query_one(oid).remove_class("on")
+        if self._overlay_open("#confirm"):
+            self._close_confirmation()
+            return
+        for oid in ("#dialog", "#usage", "#logs", "#models"):
+            self._close_overlay(oid)
+        try:
+            self.set_focus(None)
+        except Exception:
+            pass
+        self._refresh_model_views()
+
+    # ---- Model management ----
+    def _model_display_rows(self) -> list[dict]:
+        if self._models_online:
+            return self.models
+        return [
+            {"id": name, "status": {"value": "offline"}}
+            for name in _configured_model_names()
+        ]
+
+    def _model_display_ids(self) -> list[str]:
+        return [_model_key(m) for m in self._model_display_rows()]
+
+    def _preferred_active_id(self) -> str | None:
+        for m in self.models:
+            if _model_status_raw(m) == "loaded" and m.get("asleep") is not True:
+                return _model_key(m)
+        for m in self.models:
+            if _model_status_raw(m) == "loaded":
+                return _model_key(m)
+        return self._model_active
+
+    def _model_row_status(self, m) -> str:
+        state = _model_status(m)
+        pending = self._model_pending
+        if pending and pending.get("model") == _model_key(m):
+            action = pending.get("action")
+            if action == "load" and state not in ("loaded", "loading"):
+                return "loading"
+            if action == "unload" and state in ("loaded", "asleep", "parked"):
+                return "unloading"
+        return state
+
+    def _model_progress(self, m) -> str:
+        name = _model_key(m)
+        swap = self._model_swap if isinstance(self._model_swap, dict) else {}
+        target = swap.get("to")
+        loading_name = self._model_health.get("model")
+        pct = None
+        if self._model_health.get("loading") and (name in (loading_name, target) or not loading_name):
+            pct = self._model_health.get("percent")
+        live_load = self._model_live.get("load")
+        if pct is None and isinstance(live_load, dict) and name in (loading_name, target):
+            pct = live_load.get("percent")
+        if isinstance(pct, (int, float)) and not isinstance(pct, bool):
+            return f"{pct:.0f}%"
+        if isinstance(live_load, dict) and name in (loading_name, target):
+            gib = live_load.get("gib")
+            if isinstance(gib, (int, float)) and not isinstance(gib, bool):
+                return f"{gib:.1f}G"
+        return ""
+
+    def _model_swap_text(self) -> str:
+        swap = self._model_swap
+        if not isinstance(swap, dict) or not swap:
+            return ""
+        frm = swap.get("from") or "?"
+        to = swap.get("to") or "?"
+        phase = swap.get("phase") or "-"
+        elapsed = _f1(swap.get("elapsed_s")) + "s"
+        txt = f"{frm} → {to}  phase {phase}  {elapsed}"
+        waiting = swap.get("waiting")
+        if isinstance(waiting, int) and waiting:
+            txt += f"  waiting {waiting}"
+        return txt
+
+    def _model_pending_text(self) -> Text:
+        p = self._model_pending
+        t = Text()
+        if not p:
+            return t
+        elapsed = max(0, int(time.monotonic() - p.get("started", time.monotonic())))
+        t.append("PENDING  ", style=f"bold {C('#e0af68', 'yellow')}")
+        t.append(f"{str(p.get('action', '')).upper()} {p.get('model', '?')}", style=f"bold {FG}")
+        t.append(f"  {elapsed}s", style=DIM)
+        return t
+
+    def _model_row_text(self, m, width: int, selected: bool = False) -> Text:
+        name = _model_key(m)
+        state = self._model_row_status(m)
+        col = MODEL_COL.get(state, FG)
+        glyph = MODEL_GLYPH.get(state, "·")
+        ctx = _model_ctx(m)
+        ctx_s = _fmt_context(ctx) if ctx else "-"
+        gpu_s = _model_gpu_label(m) or "-"
+
+        fixed = 2 + 2 + 11 + 8 + 8
+        name_w = max(10, min(28, width - fixed - 8))
+        info_w = max(0, width - fixed - name_w)
+
+        t = Text()
+        if selected:
+            t.append("▶ ", style=f"bold {ACC}")
+        else:
+            t.append("  ", style=DIM)
+        t.append(glyph + " ", style=f"bold {col}")
+        t.append(f"{_clip(state, 10):<11}", style=f"bold {col}")
+        t.append(f"{_clip(name, name_w):<{name_w}}", style=f"bold {FG}" if state in ("loaded", "asleep") else FG)
+        t.append(f"{ctx_s:>7} ", style=DIM)
+        t.append(f"{gpu_s:<8}", style=DIM)
+
+        info_parts: list[str] = []
+        if state == "loading":
+            prog = self._model_progress(m)
+            if prog:
+                info_parts.append(prog)
+        if state == "parked" and m.get("parked_mib") is not None:
+            info_parts.append(f"parked {_fmt_mib(m.get('parked_mib'))}")
+        running, queued = m.get("running"), m.get("queued")
+        if isinstance(running, int) and running:
+            info_parts.append(f"run {running}")
+        if isinstance(queued, int) and queued:
+            info_parts.append(f"q {queued}")
+        if running is None and self._model_active == name and not self._model_pending:
+            st0 = str(self._model_live.get("state", "")).lower()
+            if st0 in ("reading", "generating"):
+                info_parts.append(st0)
+            live_q = self._model_live.get("queued")
+            if isinstance(live_q, int) and live_q:
+                info_parts.append(f"q {live_q}")
+        reason = _model_failed_reason(m)
+        if reason:
+            info_parts.append(f"error: {reason}")
+
+        if info_w > 0 and info_parts:
+            info = _clip("  ".join(info_parts), info_w)
+            style = C("#f7768e", "red") if state == "failed" else DIM
+            t.append(" " + info, style=style)
+        return t
+
+    def _models_panel_text(self) -> Text:
+        width = max(40, (self.screen.size.width or 80) - 8)
+        rows = self._model_display_rows()
+        t = Text()
+        if not self._models_online:
+            t.append("BASALT OFFLINE", style=f"bold {C('#f7768e', 'red')}")
+            t.append("  ·  model control unavailable until the server answers\n", style=DIM)
+        else:
+            swap_s = self._model_swap_text()
+            startup = self._model_startup if isinstance(self._model_startup, dict) else {}
+            if swap_s:
+                t.append("SWAP  ", style=f"bold {C('#e0af68', 'yellow')}")
+                t.append(swap_s + "\n", style=FG)
+            if startup and startup.get("state") != "ready":
+                t.append(
+                    f"STARTUP  {startup.get('state', '-')}  {startup.get('checked', '-')}/{startup.get('total', '-')}\n",
+                    style=C("#e0af68", "yellow"),
+                )
+            if self._model_error:
+                t.append(f"ERROR  {_clip(self._model_error, width)}\n", style=C("#f7768e", "red"))
+        if self._model_pending:
+            ptxt = self._model_pending_text()
+            ptxt.append("\n")
+            t.append_text(ptxt)
+
+        if not rows:
+            t.append("No models reported by Basalt." if self._models_online else "No configured model names found.", style=DIM)
+            return t
+
+        for m in rows:
+            if t:
+                t.append("\n")
+            t.append_text(self._model_row_text(m, width, selected=(_model_key(m) == self.selected_model)))
+        return t
+
+    def _models_overlay_text(self) -> Text:
+        W = self.screen.size.width or 80
+        width = max(42, int(W * 0.92) - 8)
+        rows = self._model_display_rows()
+        t = Text()
+        t.append("MODELS", style=f"bold {ACC}")
+        t.append(f"  ·  {self.url}\n\n", style=DIM)
+        if not self._models_online:
+            t.append("Basalt is offline: load/switch/unload controls are unavailable.\n", style=C("#f7768e", "red"))
+        else:
+            active = self._preferred_active_id() or "-"
+            t.append("active  ", style=DIM)
+            t.append(active, style=f"bold {C('#9ece6a', 'green')}")
+            pending = self._model_pending_text()
+            if self._model_pending:
+                t.append("   ·   ")
+                t.append_text(pending)
+            t.append("\n", style=FG)
+            swap_s = self._model_swap_text()
+            if swap_s:
+                t.append("swap    ", style=DIM)
+                t.append(swap_s + "\n", style=C("#e0af68", "yellow"))
+            startup = self._model_startup if isinstance(self._model_startup, dict) else {}
+            if startup:
+                parts = [f"state {startup.get('state', '-')}"]
+                if startup.get("total") is not None:
+                    parts.append(f"checked {startup.get('checked', '-')}/{startup.get('total', '-')}")
+                failed = startup.get("failed") or []
+                if failed:
+                    parts.append(f"failed {len(failed)}")
+                t.append("startup ", style=DIM)
+                col = C("#9ece6a", "green") if startup.get("state") == "ready" else C("#e0af68", "yellow")
+                t.append("  ".join(parts) + "\n", style=col)
+            if self._model_error:
+                t.append("error   ", style=f"bold {C('#f7768e', 'red')}")
+                t.append(_clip(self._model_error, max(12, width - 8)) + "\n", style=C("#f7768e", "red"))
+            t.append("\n")
+
+        if rows:
+            fixed = 2 + 2 + 11 + 8 + 8
+            name_w = max(10, min(28, width - fixed - 8))
+            header = Text()
+            header.append(
+                "    " + f"{'STATE':<11}{'MODEL':<{name_w}}{'CTX':>7} {'GPU':<8}INFO\n",
+                style=DIM,
+            )
+            t.append_text(header)
+            for m in rows:
+                t.append_text(self._model_row_text(m, width, selected=(_model_key(m) == self.selected_model)))
+                t.append("\n")
+        else:
+            t.append("No models reported.\n", style=DIM)
+
+        t.append("\n")
+        if self._models_online and self.selected_model:
+            row = next((m for m in rows if _model_key(m) == self.selected_model), None)
+            state = self._model_row_status(row) if row else "unknown"
+            t.append("selected  ", style=DIM)
+            t.append(f"{self.selected_model} ({state})\n", style=f"bold {FG}")
+            if self._model_pending:
+                t.append("Wait for the pending model action to finish before starting another one.\n", style=C("#e0af68", "yellow"))
+            else:
+                actions = []
+                if state == "asleep":
+                    actions.append("[Enter] wake")
+                elif state in ("parked", "unloaded"):
+                    actions.append("[Enter] load")
+                elif state == "failed":
+                    reason = _model_failed_reason(row) if row else ""
+                    if reason:
+                        t.append(
+                            f"failed model cannot be loaded while it reports an error: "
+                            f"{_clip(reason, max(12, width - 45))}\n",
+                            style=C("#f7768e", "red"),
+                        )
+                    else:
+                        actions.append("[Enter] retry load")
+                elif state in ("loading", "unloading", "starting"):
+                    t.append("model is in transition — wait for it to settle\n", style=C("#e0af68", "yellow"))
+                elif state == "loaded":
+                    actions.append("already loaded")
+                if state in ("loaded", "asleep", "parked"):
+                    actions.append("[x] unload")
+                if actions:
+                    t.append("   ·   ".join(actions) + "\n", style=FG)
+        t.append("\n[↑/↓] select  [Enter] load/switch  [x] unload  [Esc / m] close", style=DIM)
+        return t
+
+    def _refresh_model_views(self):
+        try:
+            self.query_one("#p-models").update(self._models_panel_text())
+        except Exception:
+            pass
+        if self._overlay_open("#models"):
+            try:
+                self.query_one("#models-body").update(self._models_overlay_text())
+            except Exception:
+                pass
+
+    def _refresh_confirm_overlay(self):
+        try:
+            t = Text()
+            if self._confirm_title:
+                t.append(self._confirm_title + "\n\n", style=f"bold {ACC}")
+            t.append(self._confirm_message, style=FG)
+            self.query_one("#confirm-msg").update(t)
+        except Exception:
+            pass
+
+    def _ask_confirmation(self, action: str, model: str, title: str, message: str):
+        self._confirm_action = action
+        self._confirm_model = model
+        self._confirm_title = title
+        self._confirm_message = message
+        self._refresh_confirm_overlay()
+        self.query_one("#confirm").add_class("on")
+        self.query_one("#confirm-no").focus()
+
+    def _close_confirmation(self):
+        self._close_overlay("#confirm")
+        self._confirm_action = None
+        self._confirm_model = None
+        self._confirm_title = ""
+        self._confirm_message = ""
+        try:
+            self.set_focus(None)
+        except Exception:
+            pass
+
+    def _focus_confirm_btn(self, step):
+        btns = [self.query_one("#confirm-no"), self.query_one("#confirm-yes")]
+        cur = self.focused
+        i = btns.index(cur) if cur in btns else 0
+        btns[(i + step) % len(btns)].focus()
+
+    def _start_model_control(self, action: str, name: str):
+        if self._model_pending is not None:
+            self.notify("A model control action is already in progress", severity="warning")
+            return
+        if not self._models_online:
+            self.notify("Basalt is offline; model control is unavailable", severity="error")
+            return
+        endpoint = "load" if action == "load" else "unload"
+        self._model_error = None
+        self._model_pending = {
+            "action": action,
+            "model": name,
+            "endpoint": endpoint,
+            "started": time.monotonic(),
+        }
+        self.selected_model = name
+        self._refresh_model_views()
+        threading.Thread(
+            target=self._model_control_worker,
+            args=(action, name),
+            daemon=True,
+            name=f"clochan-model-{action}",
+        ).start()
+
+    def _model_control_worker(self, action: str, name: str):
+        endpoint = "load" if action == "load" else "unload"
+        code, body, error = None, None, None
+        try:
+            code, body = _post_json(
+                self.url.rstrip("/") + f"/v1/{endpoint}",
+                {"model": name},
+            )
+        except Exception as e:
+            error = str(e)
+        try:
+            self.call_from_thread(self._model_control_done, action, name, code, body, error)
+        except Exception:
+            pass
+
+    def _format_model_control_error(self, action: str, name: str, code, body, error) -> str:
+        if error is not None:
+            return f"Cannot reach Basalt—{error}"
+        msg = _api_error_message(body, code)
+        if code == 404:
+            return f"Model '{name}' not found"
+        if code == 409:
+            return f"Model '{name}' is busy—{msg}"
+        if code == 415:
+            return "Basalt rejected the JSON request body (HTTP 415)"
+        if code == 503:
+            return f"Basalt refused to {action} '{name}'—{msg}"
+        return f"{action.capitalize()} failed (HTTP {code})—{msg}"
+
+    def _model_control_done(self, action: str, name: str, code, body, error):
+        pending = self._model_pending
+        if pending and pending.get("action") == action and pending.get("model") == name:
+            self._model_pending = None
+        if error is not None or code != 200:
+            msg = self._format_model_control_error(action, name, code, body, error)
+            self._model_error = f"{action.upper()} {name}  {msg}"
+            self.notify(msg, severity="error")
+        else:
+            status = body.get("status") if isinstance(body, dict) else None
+            status = str(status or "").lower()
+            if action == "load":
+                msg = f"{name} loaded" if status == "loaded" else f"{name}: {status or 'load request completed'}"
+            else:
+                msg = f"{name} unloaded" if status in ("unloaded", "not loaded") else f"{name}: {status or 'unload request completed'}"
+            self._model_error = None
+            self.notify(msg)
+        self._refresh_model_views()
+        self.poll()
+
+    def _model_other_loaded(self, target: str) -> list[dict]:
+        out = []
+        for m in self.models:
+            if _model_key(m) == target:
+                continue
+            if _model_status(m) in ("loaded", "asleep"):
+                out.append(m)
+        return out
+
+    def action_models(self):
+        if self._overlay_open("#confirm") or self._overlay_open("#dialog"):
+            return
+        self._close_overlay("#logs")
+        self._close_overlay("#usage")
+        if self._overlay_open("#models"):
+            self._close_overlay("#models")
+            return
+        ids = self._model_display_ids()
+        if self.selected_model not in ids:
+            pref = self._preferred_active_id()
+            self.selected_model = pref if pref in ids else (ids[0] if ids else None)
+        self.query_one("#models").add_class("on")
+        self._refresh_model_views()
+
+    def action_model_prev(self):
+        if not self._overlay_open("#models") or self._overlay_open("#confirm"):
+            return
+        ids = self._model_display_ids()
+        if not ids:
+            return
+        try:
+            i = ids.index(self.selected_model)
+        except ValueError:
+            i = 0
+        self.selected_model = ids[(i - 1) % len(ids)]
+        self._refresh_model_views()
+
+    def action_model_next(self):
+        if not self._overlay_open("#models") or self._overlay_open("#confirm"):
+            return
+        ids = self._model_display_ids()
+        if not ids:
+            return
+        try:
+            i = ids.index(self.selected_model)
+        except ValueError:
+            i = -1
+        self.selected_model = ids[(i + 1) % len(ids)]
+        self._refresh_model_views()
+
+    def action_model_load(self):
+        if not self._overlay_open("#models") or self._overlay_open("#confirm"):
+            return
+        if self._model_pending:
+            self.notify("A model control action is already in progress", severity="warning")
+            return
+        if not self._models_online:
+            self.notify("Basalt is offline; model control is unavailable", severity="error")
+            return
+        name = self.selected_model
+        rows = self._model_display_rows()
+        row = next((m for m in rows if _model_key(m) == name), None)
+        if not name or row is None:
+            return
+        raw = _model_status_raw(row)
+        state = _model_status(row)
+        if raw == "starting":
+            self.notify(f"Model '{name}' is still starting; wait for readiness", severity="warning")
+            return
+        if raw == "failed" and _model_failed_reason(row):
+            self.notify(f"Model '{name}' failed: {_model_failed_reason(row)}", severity="error")
+            return
+        if state == "loading":
+            self.notify(f"Model '{name}' is already loading", severity="warning")
+            return
+        if state == "loaded" and row.get("asleep") is not True:
+            self.notify(f"Model '{name}' is already loaded")
+            return
+
+        if state == "asleep":
+            # Waking asleep weights is not destructive and does not require a confirmation.
+            self._start_model_control("load", name)
+            return
+
+        others = self._model_other_loaded(name)
+        if others:
+            current = ", ".join(_model_key(m) for m in others)
+            if state == "parked":
+                msg = (
+                    f"Load parked model '{name}' while '{current}' is loaded?\n\n"
+                    "Basalt may release cached state or unload a loaded model to make room before "
+                    "bringing in the target. This can take minutes and a running or queued request "
+                    "can block the switch (HTTP 409)."
+                )
+            else:
+                msg = (
+                    f"Load '{name}' and switch away from '{current}'?\n\n"
+                    "Basalt may unload the currently loaded model before bringing in the target. "
+                    "This can take minutes and a running or queued request can block the switch (HTTP 409)."
+                )
+            self._ask_confirmation(
+                "load",
+                name,
+                f"Switch model → {name}",
+                msg,
+            )
+            return
+        self._start_model_control("load", name)
+
+    def action_model_unload(self):
+        if not self._overlay_open("#models") or self._overlay_open("#confirm"):
+            return
+        if self._model_pending:
+            self.notify("A model control action is already in progress", severity="warning")
+            return
+        if not self._models_online:
+            self.notify("Basalt is offline; model control is unavailable", severity="error")
+            return
+        name = self.selected_model
+        rows = self._model_display_rows()
+        row = next((m for m in rows if _model_key(m) == name), None)
+        if not name or row is None:
+            return
+        state = _model_status(row)
+        raw = _model_status_raw(row)
+        if state in ("loading", "starting") or raw in ("loading", "starting"):
+            self.notify(f"Model '{name}' is in transition; wait before unloading", severity="warning")
+            return
+        if state == "failed":
+            self.notify(f"Model '{name}' failed and is not loaded", severity="warning")
+            return
+        if state not in ("loaded", "asleep", "parked"):
+            self.notify(f"Model '{name}' is already unloaded")
+            return
+        if state == "parked":
+            msg = (
+                f"Evict parked model '{name}'?\n\n"
+                "Its held RAM/VRAM cache is released. A running or queued request can make Basalt refuse the unload (HTTP 409)."
+            )
+        else:
+            msg = (
+                f"Unload model '{name}'?\n\n"
+                "Requests that are running or queued block an unload; Basalt then answers HTTP 409 and keeps the model loaded. "
+                "Other loaded models (if any) are left alone."
+            )
+        self._ask_confirmation("unload", name, f"Unload model {name}", msg)
 
     # ---- Server control ----
     def action_launch(self):
@@ -738,7 +1491,7 @@ class Clochan(App):
         elif proc is not None:
             self.proc = proc
             self._ready_notified = False
-            self.notify(f"Basalt gestartet (PID {proc.pid})")
+            self.notify(f"Basalt started (PID {proc.pid})")
 
     def _owned_pid(self):
         if self.proc is not None and self.proc.poll() is None:
@@ -787,22 +1540,25 @@ class Clochan(App):
 
     def action_stop(self):
         if self._stop_proc():
-            self.notify("Basalt gestoppt")
+            self.notify("Basalt stopped")
             self.poll()
         else:
-            self.notify("Kein laufender Basalt-Prozess gefunden")
+            self.notify("No running Basalt process found")
 
     def action_quit(self):
         # Close open info overlays first instead of exiting directly
-        for oid in ("#usage", "#logs"):
-            w = self.query_one(oid)
-            if "on" in (w.classes or []):
-                w.remove_class("on")
+        for oid in ("#confirm", "#models", "#usage", "#logs"):
+            if self._overlay_open(oid):
+                if oid == "#confirm":
+                    self._close_confirmation()
+                else:
+                    self._close_overlay(oid)
+                    self._refresh_model_views()
                 return
         pid = self._owned_pid()
         if pid is not None:
             self.query_one("#dialog-msg").update(
-                f"Basalt läuft (PID {pid}).\nIm Hintergrund weiterlaufen lassen oder stoppen?"
+                f"Basalt is running (PID {pid}).\nLeave it running in the background or stop it?"
             )
             self.query_one("#dialog").add_class("on")
             self.query_one("#leave").focus()
@@ -811,11 +1567,15 @@ class Clochan(App):
             self.exit()
 
     def action_nav_left(self):
-        if "on" in (self.query_one("#dialog").classes or []):
+        if self._overlay_open("#confirm"):
+            self._focus_confirm_btn(-1)
+        elif self._overlay_open("#dialog"):
             self._focus_dialog_btn(-1)
 
     def action_nav_right(self):
-        if "on" in (self.query_one("#dialog").classes or []):
+        if self._overlay_open("#confirm"):
+            self._focus_confirm_btn(1)
+        elif self._overlay_open("#dialog"):
             self._focus_dialog_btn(1)
 
     def _focus_dialog_btn(self, step):
@@ -826,14 +1586,23 @@ class Clochan(App):
 
     def on_button_pressed(self, ev):
         if ev.button.id == "leave":
-            self.query_one("#dialog").remove_class("on")
+            self._close_overlay("#dialog")
             self._flush_usage()
             self.exit()
         elif ev.button.id == "stop":
             self._stop_proc()
-            self.query_one("#dialog").remove_class("on")
+            self._close_overlay("#dialog")
             self._flush_usage()
             self.exit()
+        elif ev.button.id == "confirm-no":
+            self._close_confirmation()
+        elif ev.button.id == "confirm-yes":
+            action, model = self._confirm_action, self._confirm_model
+            self._close_confirmation()
+            if action and model:
+                self._start_model_control(action, model)
+            else:
+                self._refresh_model_views()
 
     def action_theme(self):
         global THEME_I
@@ -844,6 +1613,8 @@ class Clochan(App):
         except Exception:
             pass
         self.query_one("#title").update(self._title_text())
+        self._refresh_model_views()
+        self._refresh_confirm_overlay()
         self.poll()
 
     def action_refresh(self):
@@ -874,7 +1645,10 @@ class Clochan(App):
         self._last_totals = dict(cur)
 
     def action_usage(self):
-        self.query_one("#logs").remove_class("on")
+        if self._overlay_open("#confirm"):
+            return
+        self._close_overlay("#logs")
+        self._close_overlay("#models")
         u = self.query_one("#usage")
         if "on" in (u.classes or []):
             u.remove_class("on")
@@ -884,7 +1658,10 @@ class Clochan(App):
             u.add_class("on")
 
     def action_logs(self):
-        self.query_one("#usage").remove_class("on")
+        if self._overlay_open("#confirm"):
+            return
+        self._close_overlay("#usage")
+        self._close_overlay("#models")
         lg = self.query_one("#logs")
         if "on" in (lg.classes or []):
             lg.remove_class("on")
@@ -912,10 +1689,10 @@ class Clochan(App):
                         col = FG
                     t.append(s + "\n", style=col)
             except Exception as e:
-                t.append(f"Fehler beim Lesen: {e}\n", style=C("#f7768e", "red"))
+                t.append(f"Error reading log: {e}\n", style=C("#f7768e", "red"))
         else:
-            t.append("(Keine Logdatei vorhanden – Basalt ggf. extern gestartet)\n", style=DIM)
-        t.append("\n[esc / g] schließen", style=DIM)
+            t.append("(No log file present—Basalt may have been started externally)\n", style=DIM)
+        t.append("\n[esc / g] close", style=DIM)
         try:
             self.query_one("#logs-body").update(t)
         except Exception:
@@ -926,7 +1703,7 @@ class Clochan(App):
         try:
             con = _usage_db()
         except Exception as e:
-            self.query_one("#usage-body").update(f"Usage-DB Fehler: {e}")
+            self.query_one("#usage-body").update(f"Usage database error: {e}")
             return
         try:
             today = time.strftime("%Y-%m-%d")
@@ -936,15 +1713,15 @@ class Clochan(App):
             )
             sess_row = con.execute(agg + "FROM usage WHERE ts>=?", (self._app_start,)).fetchone()
             day_row = con.execute(agg + "FROM usage WHERE day=?", (today,)).fetchone()
-            t.append("USAGE  (Tokens erfasst während Clochan läuft)\n\n", style=f"bold {ACC}")
-            t.append(f"Heute ({today})\n", style=f"bold {FG}")
+            t.append("USAGE  (tokens recorded while Clochan runs)\n\n", style=f"bold {ACC}")
+            t.append(f"Today ({today})\n", style=f"bold {FG}")
             self._usage_line(t, day_row)
             t.append(
-                f"\nSession (seit {time.strftime('%H:%M', time.localtime(self._app_start))})\n",
+                f"\nSession (since {time.strftime('%H:%M', time.localtime(self._app_start))})\n",
                 style=f"bold {FG}",
             )
             self._usage_line(t, sess_row)
-            t.append("\nLetzte 7 Tage\n", style=f"bold {FG}")
+            t.append("\nLast 7 days\n", style=f"bold {FG}")
             rows = con.execute(
                 "SELECT day,SUM(requests),SUM(prompt),SUM(written) FROM usage"
                 " GROUP BY day ORDER BY day DESC LIMIT 7"
@@ -954,7 +1731,7 @@ class Clochan(App):
                 t.append(f"prompt {pr / 1e6:6.2f}M   out {wr / 1e3:7.1f}K   req {rq}\n", style=FG)
         finally:
             con.close()
-        t.append("\n[esc / u] schließen", style=DIM)
+        t.append("\n[esc / u] close", style=DIM)
         try:
             self.query_one("#usage-body").update(t)
         except Exception:
@@ -1018,18 +1795,36 @@ class Clochan(App):
 
         # ---- OFFLINE / UNREACHABLE (with local hardware fallback) ----
         if err is not None:
+            self._models_online = False
+            self.models = []
+            self._model_live = {}
+            self._model_swap = None
+            self._model_startup = None
+            self._model_engine = {}
+            self._model_health = {}
+            self._model_active = None
+            if self.active_model is not None:
+                self.active_model = None
+                try:
+                    self.query_one("#title").update(self._title_text())
+                except Exception:
+                    pass
+            ids = self._model_display_ids()
+            if self.selected_model not in ids:
+                self.selected_model = ids[0] if ids else None
+
             ov = Text()
             pid = self._owned_pid()
             if pid:
                 ov.append("STARTING / SWAPPING…\n", style=f"bold {C('#e0af68', 'yellow')}")
-                ov.append(f"Prozess aktiv (PID {pid}), warte auf {self.url}/metrics\n", style=FG)
+                ov.append(f"Process active (PID {pid}), waiting for {self.url}/metrics\n", style=FG)
             else:
                 ov.append("OFFLINE\n", style=f"bold {C('#f7768e', 'red')}")
-                ov.append(f"Basalt nicht erreichbar ({err})\n", style=DIM)
-                ov.append("Drücke [l] zum Starten mit basalt_config.json\n", style=ACC)
+                ov.append(f"Basalt unreachable ({err})\n", style=DIM)
+                ov.append("Press [l] to start with basalt_config.json\n", style=ACC)
             cfg_models = _configured_model_names()
             if cfg_models:
-                ov.append(f"Config-Modelle: {', '.join(cfg_models)}", style=DIM)
+                ov.append(f"Configured models: {', '.join(cfg_models)}", style=DIM)
             self._set("OVERVIEW", ov)
 
             if local_hw:
@@ -1057,20 +1852,24 @@ class Clochan(App):
                     gp.append(f"{g['power']:.0f}/{g['power_limit']:.0f}W  ", style=DIM)
                     gp.append(f"{g['temp']}°C\n", style=C("#e0af68", "yellow"))
                     gp.append(f"  vram {_gib(g['mem_used'])}/{_gib(g['mem_total'])} (via nvidia-smi)", style=DIM)
-                self._set("HARDWARE", gp if local_hw["gpus"] else Text("Offline-GPU-Anzeige nicht verfügbar (nvidia-smi fehlt; Online-Anzeige nutzt Basalt-Metriken)", style=DIM))
+                self._set("HARDWARE", gp if local_hw["gpus"] else Text(
+                    "Offline GPU display unavailable (nvidia-smi missing; online display uses Basalt metrics)",
+                    style=DIM,
+                ))
 
                 ram = Text()
                 ram.append(
                     f"used {_gib(local_hw['ram_used'])} / {_gib(local_hw['ram_total'])}  "
-                    f"(frei {_gib(local_hw['ram_avail'])})\n",
+                    f"(free {_gib(local_hw['ram_avail'])})\n",
                     style=FG,
                 )
                 if disk_info:
                     ram.append(
-                        f"NVMe ({disk_info['path']}): {_gib(disk_info['free'])} frei / {_gib(disk_info['total'])}",
+                        f"NVMe ({disk_info['path']}): {_gib(disk_info['free'])} free / {_gib(disk_info['total'])}",
                         style=DIM,
                     )
                 self._set("RAM", ram)
+            self._refresh_model_views()
             return
 
         # ---- ONLINE: BASALT METRICS ----
@@ -1079,6 +1878,23 @@ class Clochan(App):
         eng = m.get("engine") or {}
         tot = m.get("totals") or {}
         reqs = m.get("requests") or []
+
+        models_raw = m.get("models")
+        self._models_online = isinstance(models_raw, list)
+        self.models = [x for x in models_raw if isinstance(x, dict)] if self._models_online else []
+        self._model_live = live
+        self._model_swap = m.get("swap") or (h.get("swap") if isinstance(h, dict) else None)
+        self._model_startup = m.get("startup") if isinstance(m.get("startup"), dict) else None
+        self._model_health = h if isinstance(h, dict) else {}
+        self._model_engine = eng
+        ids = self._model_display_ids()
+        active_row = next((row for row in self.models if _model_status(row) == "loaded"), None)
+        if active_row is None:
+            active_row = next((row for row in self.models if _model_status_raw(row) == "loaded"), None)
+        self._model_active = _model_key(active_row) if active_row is not None else None
+        if self.selected_model not in ids:
+            pref = self._preferred_active_id()
+            self.selected_model = pref if pref in ids else (ids[0] if ids else None)
 
         ver = eng.get("version")
         mname = _model_name(m, h)
@@ -1095,11 +1911,24 @@ class Clochan(App):
             self._last_totals = dict(tot)
 
         st0 = str(live.get("state", "-")).lower()
-        su = (m.get("startup") or {}).get("state")
-        busy = st0 in ("reading", "loading", "warmup", "swapping") or (su is not None and su != "ready")
+        su_raw = self._model_startup.get("state") if self._model_startup else None
+        su = su_raw
+        swap_info = self._model_swap if isinstance(self._model_swap, dict) and self._model_swap else None
+        any_loading = any(_model_status(row) == "loading" for row in self.models)
+        h_loading = bool(self._model_health.get("loading"))
+        pending = self._model_pending or {}
+        pending_load = pending.get("action") == "load"
+        pending_unload = pending.get("action") == "unload"
+        busy = (
+            st0 in ("reading", "loading", "warmup", "swapping")
+            or (su is not None and su != "ready")
+            or any_loading
+            or bool(swap_info)
+            or bool(self._model_pending)
+        )
         if not busy and su == "ready" and not self._ready_notified:
             self._ready_notified = True
-            self.notify(f"Basalt bereit ({mname})")
+            self.notify(f"Basalt ready ({mname})")
 
         name_by_index = {
             g.get("index"): (g.get("name") or "gpu")
@@ -1120,12 +1949,34 @@ class Clochan(App):
         load_s = "-" if load is None else load
         cached = (tot.get("reused") or 0) / (tot.get("prompt") or 1) * 100
 
+        any_loaded_raw = any(_model_status_raw(row) == "loaded" for row in self.models)
+        any_awake_loaded = any(_model_status(row) == "loaded" for row in self.models)
+        if swap_info:
+            head_label, head_col = "SWAPPING…", C("#e0af68", "yellow")
+        elif pending_unload:
+            head_label, head_col = "UNLOADING…", C("#e0af68", "yellow")
+        elif any_loading or h_loading or st0 == "loading" or pending_load:
+            head_label, head_col = "LOADING…", C("#e0af68", "yellow")
+        elif su is not None and su != "ready":
+            head_label, head_col = "STARTING…", C("#e0af68", "yellow")
+        elif not any_loaded_raw:
+            head_label, head_col = "UNLOADED", C("#565f89", "bright_black")
+        elif not any_awake_loaded:
+            head_label, head_col = "ASLEEP", C("#7dcfff", "cyan")
+        else:
+            head_label, head_col = "READY", C("#9ece6a", "green")
+
         ov = Text()
-        ov.append(
-            f"{'LOADING…' if busy else 'READY'}  ",
-            style=f"bold {C('#e0af68', 'yellow') if busy else C('#9ece6a', 'green')}",
-        )
+        ov.append(f"{head_label}  ", style=f"bold {head_col}")
         ov.append(f"{mname}\n", style=f"bold {FG}")
+        swap_txt = self._model_swap_text()
+        if swap_txt:
+            ov.append("SWAP  ", style=DIM)
+            ov.append(swap_txt + "\n", style=C("#e0af68", "yellow"))
+        if self._model_pending:
+            ptxt = self._model_pending_text()
+            ov.append_text(ptxt)
+            ov.append("\n")
         ov.append("DECODE  ", style=DIM)
         ov.append(f"{_f1(dec) if dec is not None else '-'}", style=f"bold {C('#9ece6a', 'green')}")
         ov.append(" tok/s   ", style=DIM)
@@ -1225,7 +2076,7 @@ class Clochan(App):
         spill = eng.get("spill") or {}
         ex = Text()
         if hit is None:
-            ex.append("noch kein Request\n", style=DIM)
+            ex.append("no request yet\n", style=DIM)
         else:
             vram = hit * (1 - peer)
             cpu = max(0.0, (1 - hit) * (1 - peer) - ssd)
@@ -1266,7 +2117,7 @@ class Clochan(App):
         ram = Text()
         ram.append(
             f"used {_gib(hw.get('ram_used') or 0)} / {_gib(hw.get('ram_total') or 0)}  "
-            f"(frei {_gib(freeram)})\n",
+            f"(free {_gib(freeram)})\n",
             style=FG,
         )
         for k in ("experts", "page_cache", "other"):
@@ -1275,7 +2126,7 @@ class Clochan(App):
         if disk_info:
             ram.append(
                 f"NVMe ({os.path.basename(disk_info['path']) or '/'}): "
-                f"{_gib(disk_info['free'])} frei / {_gib(disk_info['total'])}",
+                f"{_gib(disk_info['free'])} free / {_gib(disk_info['total'])}",
                 style=DIM,
             )
         self._set("RAM", ram)
@@ -1372,14 +2223,15 @@ class Clochan(App):
         sl_txt.append(f"{(cur.get('pcie_share') or 0) * 100:.1f}% peer · ", style=C("#7aa2f7", "blue"))
         sl_txt.append(f"{(cur.get('ssd_share') or 0) * 100:.1f}% disk", style=C("#f7768e", "red"))
         self._set("SLOT", sl_txt)
+        self._refresh_model_views()
 
 
 def main():
     global THEME_I
-    ap = argparse.ArgumentParser(description="Clochan - Basalt Launcher & Monitor")
+    ap = argparse.ArgumentParser(description="Clochan - Basalt Launcher, Monitor & Model Control")
     ap.add_argument("--url", default=None, help=f"Basalt Server URL (default: {URL_DEFAULT})")
-    ap.add_argument("--launch", action="store_true", help="Basalt detached starten und überwachen")
-    ap.add_argument("--setup", action="store_true", help="Konfigurations-Assistent ausführen")
+    ap.add_argument("--launch", action="store_true", help="Start Basalt detached and monitor it")
+    ap.add_argument("--setup", action="store_true", help="Run the configuration wizard again")
     args = ap.parse_args()
 
     saved = load_config()
@@ -1411,9 +2263,9 @@ def main():
             print(f"[clochan] {err}", file=sys.stderr)
         elif proc:
             app.proc = proc
-            print(f"[clochan] Basalt gestartet (PID {proc.pid}), warte auf /health ...", file=sys.stderr)
+            print(f"[clochan] Basalt started (PID {proc.pid}), waiting for /health ...", file=sys.stderr)
             if not wait_ready(url, timeout=120):
-                print("[clochan] Basalt lädt noch – öffne TUI trotzdem.", file=sys.stderr)
+                print("[clochan] Basalt is still loading – opening the TUI anyway.", file=sys.stderr)
 
     app.run()
 
