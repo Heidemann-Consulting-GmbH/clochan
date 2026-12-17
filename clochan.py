@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Clochan - Basalt launcher + single-screen TUI monitor (Textual).
 
-Optimiert für lokales Basalt-Setup (Ubuntu Desktop & CLI-Only TTY, RTX 5090,
-Multi-Model basalt_config.json, kompatibel mit /tmp/basalt-server.{pid,log}).
+Developed and tested for a local Basalt setup (Ubuntu desktop & CLI-only TTY,
+reference system with RTX 5090, multi-model basalt_config.json, compatible with
+/tmp/basalt-server.{pid,log}). Online hardware display is vendor-independent via
+Basalt /metrics; only the optional offline GPU fallback uses nvidia-smi.
 
 Usage:
-  python clochan.py                # laufenden Basalt-Server überwachen
-  python clochan.py --launch       # Basalt detached starten + überwachen
+  python clochan.py                # monitor a running Basalt server
+  python clochan.py --launch       # start Basalt detached + monitor
   python clochan.py --url http://127.0.0.1:8080
-  python clochan.py --setup        # Konfigurations-Assistent erneut ausführen
+  python clochan.py --setup        # run the configuration wizard again
 """
 import argparse
 import json
@@ -32,7 +34,7 @@ from textual.widgets import Button, Static
 
 CLOCHAN_VERSION = "0.2.0"
 
-# Ehrliche Erkennung für Truecolor vs. 16-Farben-TTY (Ubuntu multi-user.target)
+# Honest detection for truecolor vs. 16-color TTY (Ubuntu multi-user.target)
 TRUECOLOR = os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit")
 
 
@@ -40,7 +42,7 @@ def C(true_col: str, tty_col: str) -> str:
     return true_col if TRUECOLOR else tty_col
 
 
-# ---- Standard-Pfade (passend zu ~/basalt & basalt-ctl.sh) ----
+# ---- Default paths (matching ~/basalt & basalt-ctl.sh) ----
 URL_DEFAULT = "http://127.0.0.1:8080"
 BASALT_BIN = os.path.expanduser("~/basalt/bin/basalt")
 BASALT_CONFIG = os.path.expanduser("~/basalt/basalt_config.json")
@@ -94,7 +96,7 @@ COL = {
 }
 
 
-# ---- HTTP & API Hilfsfunktionen ----
+# ---- HTTP & API helper functions ----
 def _get(url: str, timeout: float = 2.5):
     req = urllib.request.Request(url, headers={"Cache-Control": "no-cache"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -137,7 +139,7 @@ def server_ready(url: str) -> bool:
     return bool(health(url).get("loaded"))
 
 
-# ---- Prozess- & PID-Verwaltung (kompatibel zu basalt-ctl.sh) ----
+# ---- Process & PID management (compatible with basalt-ctl.sh) ----
 def _pid_alive(pid: int) -> bool:
     if not pid or pid <= 0:
         return False
@@ -174,7 +176,7 @@ def _clear_pid_file():
 
 
 def _port_pid(port: int = 8080):
-    """Findet PID des Prozesses auf `port` (ss -> lsof -> PID-Datei)."""
+    """Find the PID of the process listening on `port` (ss -> lsof -> PID file)."""
     try:
         out = subprocess.run(["ss", "-ltnp"], capture_output=True, text=True, timeout=2).stdout
         for line in out.splitlines():
@@ -195,7 +197,7 @@ def _port_pid(port: int = 8080):
 
 
 def _configured_model_names() -> list[str]:
-    """Liest die Modellnamen (alias/name/id) aus basalt_config.json (falls vorhanden)."""
+    """Read model names (alias/name/id) from basalt_config.json (if present)."""
     try:
         with open(CFG["basalt_config"]) as f:
             data = json.load(f)
@@ -213,10 +215,10 @@ def _configured_model_names() -> list[str]:
     return []
 
 
-# ---- Lokaler Hardware-Fallback (wenn Basalt gestoppt oder beim Booten ist) ----
+# ---- Local hardware fallback (when Basalt is stopped or booting) ----
 def _collect_local_hw(models_dir: str) -> dict:
     info = {"gpus": [], "ram_total": 0, "ram_used": 0, "ram_avail": 0, "disk": None}
-    # RAM aus /proc/meminfo
+    # RAM from /proc/meminfo
     try:
         mem = {}
         with open("/proc/meminfo") as f:
@@ -231,7 +233,7 @@ def _collect_local_hw(models_dir: str) -> dict:
     except Exception:
         pass
 
-    # NVMe / SSD Platz im Modell-Ordner
+    # NVMe / SSD space in the model directory
     try:
         target = models_dir if os.path.isdir(models_dir) else os.path.expanduser("~")
         du = shutil.disk_usage(target)
@@ -239,7 +241,7 @@ def _collect_local_hw(models_dir: str) -> dict:
     except Exception:
         pass
 
-    # nvidia-smi Fallback
+    # nvidia-smi fallback
     try:
         out = subprocess.run(
             [
@@ -267,7 +269,7 @@ def _collect_local_hw(models_dir: str) -> dict:
     return info
 
 
-# ---- Formatierungs-Helfer ----
+# ---- Formatting helpers ----
 def _model_name(m, h):
     eng = m.get("engine") or {}
     if eng.get("model"):
@@ -356,7 +358,7 @@ def _shade(base, t):
 
 
 def area_chart(vals, width, height, color):
-    """btop-ähnlicher Area-Chart (rechtsbündig, neueste Werte rechts)."""
+    """btop-like area chart (right-aligned, newest values on the right)."""
     vals = [float(v) for v in vals if isinstance(v, (int, float))][-width:]
     t = Text()
     if not vals:
@@ -428,7 +430,7 @@ def expert_map_text(m, cols=64):
     return t
 
 
-# ---- SQLite Usage-Accounting ----
+# ---- SQLite usage accounting ----
 def _usage_db():
     os.makedirs(CONFIG_DIR, exist_ok=True)
     con = sqlite3.connect(os.path.join(CONFIG_DIR, "usage.db"))
@@ -465,7 +467,7 @@ def _usage_write(delta: dict):
         con.close()
 
 
-# ---- Konfiguration & Launcher ----
+# ---- Configuration & launcher ----
 def load_config() -> dict:
     try:
         with open(CONFIG_PATH) as f:
@@ -496,7 +498,7 @@ def first_run_wizard():
 
 
 def launch_basalt():
-    """Startet Basalt detached und synchronisiert /tmp/basalt-server.pid."""
+    """Start Basalt detached and sync /tmp/basalt-server.pid."""
     port = _extract_port(CFG["url"])
     existing_pid = _port_pid(port)
     if existing_pid or server_reachable(CFG["url"]):
@@ -568,7 +570,7 @@ def apply_theme(app):
     return th["name"]
 
 
-# ---- Textual TUI App ----
+# ---- Textual TUI app ----
 class Clochan(App):
     CSS = """
     Screen { background: #1a1b26; layers: base overlay; }
@@ -717,7 +719,7 @@ class Clochan(App):
         self.set_interval(15.0, self._flush_usage)
         self.poll()
 
-    # ---- Overlay-Helfer ----
+    # ---- Overlay helpers ----
     def _any_overlay_open(self) -> bool:
         for oid in ("#dialog", "#usage", "#logs"):
             if "on" in (self.query_one(oid).classes or []):
@@ -728,7 +730,7 @@ class Clochan(App):
         for oid in ("#dialog", "#usage", "#logs"):
             self.query_one(oid).remove_class("on")
 
-    # ---- Server-Steuerung ----
+    # ---- Server control ----
     def action_launch(self):
         proc, err = launch_basalt()
         if err:
@@ -791,7 +793,7 @@ class Clochan(App):
             self.notify("Kein laufender Basalt-Prozess gefunden")
 
     def action_quit(self):
-        # Erst offene Info-Overlays schließen statt direkt beenden
+        # Close open info overlays first instead of exiting directly
         for oid in ("#usage", "#logs"):
             w = self.query_one(oid)
             if "on" in (w.classes or []):
@@ -847,12 +849,12 @@ class Clochan(App):
     def action_refresh(self):
         self.poll()
 
-    # ---- Usage & Log Overlays ----
+    # ---- Usage & log overlays ----
     def _flush_usage(self):
         cur, last = self._cur_totals, self._last_totals
         if not cur or last is None:
             return
-        # Neustart von Basalt erkennen (Request-Zähler gefallen)
+        # Detect a Basalt restart (request counter dropped)
         restarted = (cur.get("requests") or 0) < (last.get("requests") or 0)
         delta = {}
         for f in USAGE_FIELDS:
@@ -968,7 +970,7 @@ class Clochan(App):
         gs = wr * 1000.0 / dms if dms > 0 else 0.0
         t.append(f"read {rs:,.0f} tok/s   gen {gs:,.1f} tok/s\n", style=FG)
 
-    # ---- Asynchrones Polling (kein UI-Freeze) ----
+    # ---- Asynchronous polling (no UI freeze) ----
     def poll(self):
         self._poll_worker()
 
@@ -1004,7 +1006,7 @@ class Clochan(App):
         if pid_now and self.proc is None:
             self.ext_pid = pid_now
 
-        # Live-Log aktualisieren, falls Overlay offen ist
+        # Update live log if overlay is open
         if "on" in (self.query_one("#logs").classes or []):
             self._refresh_logs()
 
@@ -1014,7 +1016,7 @@ class Clochan(App):
         map_cols = max(20, colw - 2)
         chart_w = max(20, colw - 6)
 
-        # ---- OFFLINE / NICHT ERREICHBAR (mit lokalem Hardware-Fallback) ----
+        # ---- OFFLINE / UNREACHABLE (with local hardware fallback) ----
         if err is not None:
             ov = Text()
             pid = self._owned_pid()
@@ -1055,7 +1057,7 @@ class Clochan(App):
                     gp.append(f"{g['power']:.0f}/{g['power_limit']:.0f}W  ", style=DIM)
                     gp.append(f"{g['temp']}°C\n", style=C("#e0af68", "yellow"))
                     gp.append(f"  vram {_gib(g['mem_used'])}/{_gib(g['mem_total'])} (via nvidia-smi)", style=DIM)
-                self._set("HARDWARE", gp if local_hw["gpus"] else Text("nvidia-smi nicht verfügbar", style=DIM))
+                self._set("HARDWARE", gp if local_hw["gpus"] else Text("Offline-GPU-Anzeige nicht verfügbar (nvidia-smi fehlt; Online-Anzeige nutzt Basalt-Metriken)", style=DIM))
 
                 ram = Text()
                 ram.append(
@@ -1071,7 +1073,7 @@ class Clochan(App):
                 self._set("RAM", ram)
             return
 
-        # ---- ONLINE: BASALT METRIKEN ----
+        # ---- ONLINE: BASALT METRICS ----
         live = m.get("live") or {}
         hw = m.get("hardware") or {}
         eng = m.get("engine") or {}
@@ -1385,13 +1387,13 @@ def main():
         if saved.get(k):
             CFG[k] = os.path.expanduser(saved[k]) if k in ("basalt_bin", "basalt_config", "models_dir") else saved[k]
 
-    # Gespeichertes Theme wiederherstellen
+    # Restore saved theme
     for idx, th in enumerate(THEMES):
         if th["name"] == CFG.get("theme"):
             THEME_I = idx
             break
 
-    # Smart First-Run: nur fragen, wenn --setup gesetzt oder Standardpfade nicht existieren
+    # Smart first run: only prompt when --setup is set or default paths do not exist
     if args.setup:
         first_run_wizard()
     elif not saved:

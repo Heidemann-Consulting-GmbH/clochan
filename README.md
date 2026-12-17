@@ -25,9 +25,13 @@ This repository is a fork of the original project by Mike Deblin:
 **https://github.com/mikedeblin/Clochan**. The fork is distributed under the same MIT
 license; see [License](#license).
 
-The fork is oriented toward a local Ubuntu setup (both desktop terminals and plain
-CLI-only TTYs), a single-GPU RTX 5090 system and a multi-model
-`$HOME/basalt/basalt_config.json`. It uses `$HOME/basalt/bin/basalt` by default and
+The fork was developed and tested in a local Ubuntu setup (both desktop terminals and
+plain CLI-only TTYs) with a multi-model `$HOME/basalt/basalt_config.json`; the reference
+test machine used an RTX 5090. This is only the tested reference setup, not a hardware
+requirement: Clochan is not tied to an RTX 5090 or any particular GPU vendor. When
+Basalt is reachable, Clochan displays the GPUs and metrics Basalt reports for whatever
+hardware/backend it supports; only the optional offline GPU fallback relies on NVIDIA
+telemetry via `nvidia-smi`. By default Clochan uses `$HOME/basalt/bin/basalt` and
 supports the `/tmp/basalt-server.{pid,log}` convention.
 
 ![Dashboard](clochan.png)
@@ -52,7 +56,8 @@ Compared with the upstream baseline, this fork adds or changes:
   `SIGTERM`, then `SIGKILL` as fallback.
 - **Offline/startup visibility**: when `/metrics` is unreachable, Clochan shows
   `OFFLINE` or `STARTING / SWAPPING…` (if a Basalt PID is alive) and falls back to local
-  hardware data from `/proc/meminfo`, `nvidia-smi` and disk usage of `models_dir`.
+  RAM/disk data plus NVIDIA GPU telemetry via `nvidia-smi` where available. Online
+  monitoring is independent of GPU vendor because it uses Basalt's `/metrics`.
 - **Multi-model awareness**: the active model is shown in the title, OVERVIEW and
   TOTALS; configured model names from `basalt_config.json` are shown in OFFLINE/TOTALS.
   Model entries may use `alias`, `name` or `id` (in that priority); a dict of models
@@ -102,15 +107,19 @@ The documented default installation expects these paths:
 
 Runtime requirements:
 
-- Linux (documented setup: Ubuntu desktop or CLI-only TTY).
+- Linux (documented and tested setup: Ubuntu desktop or CLI-only TTY).
 - Python >= 3.10 and network access for the first dependency installation, unless the
   `.venv` already contains `textual` and `rich`. `start-clochan.sh` installs `uv` via
   `curl` when `uv` is missing.
 - `bash`, `curl` (only for bootstrapping `uv` if absent).
+- GPU hardware: no specific GPU model or vendor is required. In online mode Clochan
+  renders whatever GPUs Basalt exposes via `/metrics`; the reference machine used an
+  RTX 5090, but other hardware supported by Basalt works the same way.
 - Optional: `ss` from `iproute2` or `lsof` for external Basalt PID detection; without
   either, detection relies on `/tmp/basalt-server.pid`.
-- Optional: `nvidia-smi` (NVIDIA driver) for the offline GPU fallback; without it the
-  offline GPU panel reports that `nvidia-smi` is unavailable.
+- Optional: `nvidia-smi` (NVIDIA driver) for the offline GPU fallback. Without it, the
+  offline GPU panel shows that NVIDIA telemetry is unavailable, while online monitoring
+  via Basalt metrics remains unaffected.
 
 The Basalt model files referenced in `basalt_config.json` must exist locally. `models_dir`
 is used by Clochan only to show free/total disk space; the actual model paths are read by
@@ -127,7 +136,9 @@ sudo apt update
 sudo apt install -y curl iproute2 python3 python3-venv
 ```
 
-`nvidia-smi` normally comes with the NVIDIA driver. `lsof` is optional:
+`nvidia-smi` normally comes with the NVIDIA driver and is used only by the optional
+offline GPU fallback; online monitoring works without it and independently of GPU
+vendor. `lsof` is optional:
 
 ```bash
 sudo apt install -y lsof
@@ -322,14 +333,21 @@ Textual's scroll container, and the terminal's native copy selection remains ava
 | **GRAPHS** | btop-like area charts for decode tok/s and GPU0 utilization, with min/now/max captions; newest values on the right. |
 | **TOTALS** | Requests, prompt and reused totals, uptime, Basalt version, active model and configured model names/aliases from `basalt_config.json`. |
 
+Online hardware panels are model- and vendor-agnostic: they render the GPU list and
+fields that Basalt reports in `/metrics`, sorted by GPU index. (The GRAPHS panel
+currently plots GPU0 from Basalt's history.) Only the optional offline fallback queries
+`nvidia-smi` directly.
+
 ## Configuration and runtime behavior
 
 - **`config.json` keys**: `basalt_bin`, `basalt_config`, `url`, `models_dir`, `theme`.
   The theme is updated automatically when pressing `t`; `--setup` rewrites the whole
   file from the wizard answers with the currently active theme.
 - **Offline fallback**: `/proc/meminfo` supplies RAM total/available/used, `nvidia-smi`
-  supplies GPU utilization/memory/temperature/power and `shutil.disk_usage` reports disk
-  space. If `models_dir` does not exist, disk display falls back to `$HOME`.
+  supplies NVIDIA GPU utilization/memory/temperature/power where available, and
+  `shutil.disk_usage` reports disk space. On systems without `nvidia-smi`, RAM/disk data
+  still appears and online monitoring via Basalt metrics is unaffected. If `models_dir`
+  does not exist, disk display falls back to `$HOME`.
 - **PID handling**: listener lookup prefers `ss -ltnp`, then `lsof -ti tcp:<port>`, then
   `/tmp/basalt-server.pid`. The port comes from the configured/`--url` endpoint. This
   also lets `[k]` and the quit dialog handle an externally started Basalt.

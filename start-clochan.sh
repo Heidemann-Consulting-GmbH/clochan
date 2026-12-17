@@ -47,7 +47,7 @@ if ! command -v ss >/dev/null 2>&1 && ! command -v lsof >/dev/null 2>&1; then
 fi
 
 if ! command -v nvidia-smi >/dev/null 2>&1; then
-    warn "nvidia-smi nicht gefunden – Offline-GPU-Fallback nicht verfügbar."
+    warn "nvidia-smi nicht gefunden – nur der optionale Offline-GPU-Fallback fehlt; Online-Betrieb über Basalt-Metriken funktioniert herstellerunabhängig."
 fi
 
 # 5. Basalt-Setup prüfen (nur Warnung, damit reines Monitoring immer möglich bleibt)
