@@ -15,49 +15,49 @@ log()  { printf "\033[1;36m[clochan]\033[0m %s\n" "$*"; }
 warn() { printf "\033[1;33m[warn]\033[0m %s\n" "$*"; }
 err()  { printf "\033[1;31m[error]\033[0m %s\n" "$*" >&2; }
 
-# 1. Prüfen, ob clochan.py existiert
+# 1. Check whether clochan.py exists
 if [[ ! -f "$CLOCHAN_PY" ]]; then
-    err "clochan.py nicht gefunden unter: $CLOCHAN_PY"
+    err "clochan.py not found at: $CLOCHAN_PY"
     exit 1
 fi
 
-# 2. Sicherstellen, dass uv verfügbar ist (sonst nachinstallieren)
+# 2. Ensure uv is available (install it if missing)
 if ! command -v uv >/dev/null 2>&1; then
-    warn "uv nicht gefunden – installiere uv..."
+    warn "uv not found - installing uv..."
     if ! command -v curl >/dev/null 2>&1; then
-        err "curl fehlt. Bitte zuerst installieren: sudo apt update && sudo apt install -y curl"
+        err "curl is missing. Please install it first: sudo apt update && sudo apt install -y curl"
         exit 1
     fi
     curl -LsSf https://astral.sh/uv/install.sh | sh
     export PATH="$HOME/.local/bin:$PATH"
 fi
 
-# 3. Isolierte Python-Umgebung + Abhängigkeiten (textual, rich) sicherstellen
+# 3. Ensure isolated Python environment + dependencies (textual, rich)
 if [[ ! -x "$VENV_PY" ]] || ! "$VENV_PY" -c "import textual, rich" >/dev/null 2>&1; then
-    log "Richte Python-Umgebung in $VENV_DIR ein (textual + rich)..."
+    log "Setting up Python environment in $VENV_DIR (textual + rich)..."
     mkdir -p "$CLOCHAN_DIR"
     uv venv --python ">=3.10" "$VENV_DIR"
     uv pip install --python "$VENV_PY" --upgrade textual rich
 fi
 
-# 4. Optionale Ubuntu-Werkzeuge prüfen (PID-Erkennung & GPU-Fallback)
+# 4. Check optional Ubuntu tools (PID detection & GPU fallback)
 if ! command -v ss >/dev/null 2>&1 && ! command -v lsof >/dev/null 2>&1; then
-    warn "Weder 'ss' (iproute2) noch 'lsof' gefunden – externe Basalt-PID-Erkennung eingeschränkt."
-    warn "Tipp: sudo apt install -y iproute2"
+    warn "Neither 'ss' (iproute2) nor 'lsof' found - external Basalt PID detection is limited."
+    warn "Tip: sudo apt install -y iproute2"
 fi
 
 if ! command -v nvidia-smi >/dev/null 2>&1; then
-    warn "nvidia-smi nicht gefunden – nur der optionale Offline-GPU-Fallback fehlt; Online-Betrieb über Basalt-Metriken funktioniert herstellerunabhängig."
+    warn "nvidia-smi not found - only the optional offline GPU fallback is unavailable; online mode via Basalt metrics works independently of GPU vendor."
 fi
 
-# 5. Basalt-Setup prüfen (nur Warnung, damit reines Monitoring immer möglich bleibt)
+# 5. Check Basalt setup (warning only, so pure monitoring always remains possible)
 if [[ ! -x "$BASALT_BIN" ]]; then
-    warn "Basalt-Binary nicht gefunden/ausführbar: $BASALT_BIN"
+    warn "Basalt binary not found/executable: $BASALT_BIN"
 fi
 if [[ ! -f "$BASALT_CONFIG" ]]; then
-    warn "Basalt-Config nicht gefunden: $BASALT_CONFIG"
+    warn "Basalt config not found: $BASALT_CONFIG"
 fi
 
-# 6. Clochan starten (COLORTERM bewusst nicht überschreiben für sauberen TTY-Modus)
+# 6. Start Clochan (deliberately do not overwrite COLORTERM for proper TTY mode)
 chmod +x "$CLOCHAN_PY" 2>/dev/null || true
 exec "$VENV_PY" "$CLOCHAN_PY" "$@"
